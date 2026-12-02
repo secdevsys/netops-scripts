@@ -1,0 +1,32 @@
+function Get-Paths($o, $p) {
+    if ($null -eq $o) { return }
+    if ($o -is [System.Array]) { foreach ($e in $o) { Get-Paths $e ($p + '[]') }; return }
+    if ($o -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($q in $o.PSObject.Properties) {
+            $p + '.' + $q.Name
+            Get-Paths $q.Value ($p + '.' + $q.Name)
+        }
+    }
+}
+
+$out = foreach ($f in Get-ChildItem -Recurse -Filter *.json) {
+    $j = Get-Content $f.FullName -Raw | ConvertFrom-Json
+    "=== FILE"
+    "first char: " + (Get-Content $f.FullName -Raw).TrimStart()[0]
+    if ($j -is [System.Array]) {
+        "--- type counts"
+        $j | Group-Object type | ForEach-Object { "{0} = {1}" -f $_.Name, $_.Count }
+        "--- field paths"
+        $j | ForEach-Object { Get-Paths $_ $_.type } | Sort-Object -Unique
+        "--- built-in names"
+        $j | Where-Object { $_.type -in 'RulebaseAction','Track','Global','CpmiAnyObject' } |
+            ForEach-Object { "{0}: {1}" -f $_.type, $_.name } | Sort-Object -Unique
+        "--- NAT methods"
+        $j | Where-Object { $_.type -eq 'nat-rule' } | ForEach-Object { $_.method } | Sort-Object -Unique
+        "--- port formats (digits masked)"
+        $j | Where-Object { $_.port } | ForEach-Object { $_.port -replace '\d+','N' } | Sort-Object -Unique
+    } else {
+        Get-Paths $j 'root' | Sort-Object -Unique
+    }
+}
+$out | Out-File inventory.txt -Encoding utf8
