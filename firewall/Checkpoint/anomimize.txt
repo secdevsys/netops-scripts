@@ -1,0 +1,25 @@
+function Get-Shape($o, $name) {
+    if ($null -eq $o) { return 'null' }
+    if ($o -is [System.Array]) {
+        $seen = @{}; $out = @()
+        foreach ($e in $o) {
+            $k = '_'
+            if ($e -is [pscustomobject] -and $e.PSObject.Properties['type']) { $k = $e.type }
+            if (-not $seen.ContainsKey($k)) { $seen[$k] = 1; $out += ,(Get-Shape $e) }
+        }
+        return ,$out
+    }
+    if ($o -is [pscustomobject]) {
+        $h = [ordered]@{}
+        foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = Get-Shape $p.Value $p.Name }
+        return [pscustomobject]$h
+    }
+    if ($name -eq 'type') { return $o }
+    return $o.GetType().Name
+}
+
+Get-ChildItem -Recurse -Filter *.json | ForEach-Object {
+    $j = Get-Content $_.FullName -Raw | ConvertFrom-Json
+    "=== " + $_.Name
+    Get-Shape $j | ConvertTo-Json -Depth 50
+} | Out-File shape.txt -Encoding utf8
