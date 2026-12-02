@@ -1,0 +1,1453 @@
+<#
+.SYNOPSIS
+    Converts a Check Point "Show Package Tool" export (JSON files) into PAN-OS set commands
+    for a single firewall / HA pair (vsys1).
+
+.DESCRIPTION
+    Reads only local files. Nothing is sent anywhere.
+    Output (in -OutDir):
+      00_zones_TODO.txt       proposed zones (create them + bind interfaces BEFORE loading rules)
+      01_objects.txt          tags, addresses, groups, EDLs, services, service groups
+      02_security_rules.txt   security rules, in Check Point order
+      03_nat_rules.txt        NAT rules, in Check Point order (+ U-turn rules)
+      04_vpn.txt              site-to-site VPNs (complete the TODO lines first)
+      report.csv             everything skipped, approximated or needing review
+      name_map.csv            Check Point name -> PAN-OS name, when a name had to change
+      summary.txt             counts, to check nothing was lost
+
+    Compatible with Windows PowerShell 5.1.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\cp2pan.ps1 -ExportDir "C:\migration\show_package" -OutDir "C:\migration\pan_out"
+
+.EXAMPLE
+    # with the routing table of the active cluster member ("ip route show > routes.txt" in Expert mode)
+    powershell -ExecutionPolicy Bypass -File .\cp2pan.ps1 -ExportDir "C:\migration\show_package" -OutDir "C:\migration\pan_out" -RoutesFile "C:\migration\routes.txt"
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$ExportDir,
+    [string]$OutDir = '.\pan_out',
+    [string]$ClusterName = '',
+    [string]$AccessFile = '',
+    [string]$NatFile = '',
+    [string]$RoutesFile = '',
+    [string]$VpnZone = 'Z_VPN',
+    [string]$VirtualRouter = 'default',
+    [int]$TunnelStart = 10,
+    [string]$ZonePrefix = 'Z_',
+    [string]$ReviewTag = 'MIG-REVIEW'
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------- output buffers & report
+$L_Tag = New-Object 'System.Collections.Generic.List[string]'
+$L_Obj = New-Object 'System.Collections.Generic.List[string]'
+$L_Sec = New-Object 'System.Collections.Generic.List[string]'
+$L_Nat = New-Object 'System.Collections.Generic.List[string]'
+$L_Zone = New-Object 'System.Collections.Generic.List[string]'
+$Report = New-Object System.Collections.ArrayList
+$NameMap = New-Object System.Collections.ArrayList
+
+function Add-Report([string]$Severity, [string]$Area, [string]$Item, [string]$Message) {
+    [void]$Report.Add([pscustomobject]@{ Severity = $Severity; Area = $Area; Item = $Item; Message = $Message })
+}
+
+function Clean-Text($s, [int]$max) {
+    if ($null -eq $s) { return '' }
+    $t = ([string]$s) -replace '[\r\n\t]', ' '
+    $t = $t -replace '"', "'"
+    # "?" triggers the CLI help and a trailing "\" can escape the closing quote when pasting
+    $t = $t -replace '\?', '.'
+    $t = $t -replace '\\', '/'
+    $t = $t.Trim()
+    if ($t.Length -gt $max) { $t = $t.Substring(0, $max) }
+    return $t
+}
+
+function Format-Members($list) {
+    $a = @($list)
+    if ($a.Count -eq 1) { return [string]$a[0] }
+    return '[ ' + ($a -join ' ') + ' ]'
+}
+
+function Format-Zones($z) {
+    if ($null -eq $z) { return 'any' }
+    $a = @($z)
+    if ($a.Count -eq 0) { return 'any' }
+    return Format-Members $a
+}
+
+# ---------------------------------------------------------------- PAN-OS name handling
+$Reserved = @('any', 'application-default', 'service-http', 'service-https', 'default', 'none', 'select')
+$Registry = @{ addr = @{}; svc = @{}; rule = @{}; nat = @{}; tag = @{}; zone = @{}; cryp = @{}; ikegw = @{}; tun = @{}; route = @{} }
+$MaxLen = @{ addr = 63; svc = 63; rule = 63; nat = 63; tag = 127; zone = 31; cryp = 31; ikegw = 31; tun = 31; route = 31 }
+
+function Get-SafeName([string]$orig, [string]$ns, [string]$key) {
+    $reg = $Registry[$ns]
+    $max = $MaxLen[$ns]
+    if ([string]::IsNullOrEmpty($orig)) { $orig = 'unnamed' }
+    $n = $orig -replace '[^A-Za-z0-9._-]', '_'
+    if ($n -notmatch '^[A-Za-z0-9]') { $n = 'o' + $n }
+    if ($Reserved -contains $n.ToLower()) { $n = $n + '_cp' }
+    if ($n.Length -gt $max) { $n = $n.Substring(0, $max) }
+    $base = $n
+    $i = 2
+    while ($reg.ContainsKey($n.ToLower()) -and $reg[$n.ToLower()] -ne $key) {
+        $suffix = '_' + $i
+        $cut = [Math]::Min($base.Length, $max - $suffix.Length)
+        $n = $base.Substring(0, $cut) + $suffix
+        $i++
+    }
+    if (-not $reg.ContainsKey($n.ToLower())) {
+        $reg[$n.ToLower()] = $key
+        if ($n -ne $orig) {
+            [void]$NameMap.Add([pscustomobject]@{ Type = $ns; CheckPointName = $orig; PanOsName = $n })
+        }
+    }
+    return $n
+}
+
+# ---------------------------------------------------------------- load the export
+$ExportDir = (Resolve-Path -Path $ExportDir).Path
+$OutDir = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
+
+$Obj = @{}
+$ObjByName = @{}
+$ObjList = New-Object System.Collections.ArrayList
+$AccessSets = @()
+$NatSets = @()
+$ThreatFiles = @()
+$GwList = @()
+$GwSeen = @{}
+$Index = $null
+
+# gateway file last, so the richer objects file wins for shared UIDs
+$files = Get-ChildItem -Path $ExportDir -Recurse -Filter '*.json' | Sort-Object { $_.Name -like '*gateway_objects*' }, Name
+
+foreach ($f in $files) {
+    $raw = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+    $j = $raw | ConvertFrom-Json
+    if ($null -eq $j) { continue }
+    if ($j -isnot [System.Array]) {
+        if ($j.PSObject.Properties['policyPackages']) { $Index = $j }
+        continue
+    }
+    $types = @{}
+    foreach ($e in $j) { if ($e.type) { $types[[string]$e.type] = 1 } }
+
+    if ($types.ContainsKey('access-rule') -or $types.ContainsKey('access-section')) {
+        $AccessSets += [pscustomobject]@{ Name = $f.Name; Data = $j }
+    }
+    elseif ($types.ContainsKey('nat-rule') -or $types.ContainsKey('nat-section')) {
+        $NatSets += [pscustomobject]@{ Name = $f.Name; Data = $j }
+    }
+    elseif ($types.ContainsKey('threat-rule') -or $types.ContainsKey('threat-exception') -or $types.ContainsKey('threat-section')) {
+        $ThreatFiles += $f.Name
+    }
+    else {
+        foreach ($e in $j) {
+            if ($e.type -eq 'CpmiGatewayCluster' -and -not $GwSeen.ContainsKey([string]$e.uid)) { $GwSeen[[string]$e.uid] = 1; $GwList += $e }
+            if ($e.uid) {
+                $u = [string]$e.uid
+                if (-not $Obj.ContainsKey($u)) { $Obj[$u] = $e; [void]$ObjList.Add($e) }
+            }
+        }
+    }
+}
+
+foreach ($e in $ObjList) {
+    if ($e.name) {
+        $nm = [string]$e.name
+        if (-not $ObjByName.ContainsKey($nm)) { $ObjByName[$nm] = [string]$e.uid }
+    }
+}
+
+if ($AccessFile) { $AccessSets = @($AccessSets | Where-Object { $_.Name -like $AccessFile }) }
+if ($NatFile) { $NatSets = @($NatSets | Where-Object { $_.Name -like $NatFile }) }
+if ($AccessSets.Count -ne 1) {
+    throw ("Expected exactly 1 access rulebase file, found {0}: {1}. Use -AccessFile 'name*'." -f $AccessSets.Count, (($AccessSets | ForEach-Object { $_.Name }) -join ', '))
+}
+if ($NatSets.Count -gt 1) {
+    throw ("Found several NAT files: {0}. Use -NatFile 'name*'." -f (($NatSets | ForEach-Object { $_.Name }) -join ', '))
+}
+if ($Obj.Count -eq 0) { throw 'No objects file found (the *_objects.json file).' }
+
+foreach ($t in $ThreatFiles) {
+    Add-Report 'INFO' 'threat-prevention' $t 'Threat Prevention / IPS layer not converted: rebuild it with PAN-OS Security Profiles.'
+}
+
+# ---------------------------------------------------------------- helpers on objects
+function Resolve-Uid([string]$x) {
+    if ($Obj.ContainsKey($x)) { return $x }
+    if ($ObjByName.ContainsKey($x)) { return $ObjByName[$x] }
+    return $x
+}
+
+function Get-ObjName([string]$uid) {
+    if ($Obj.ContainsKey($uid)) { return [string]$Obj[$uid].name }
+    return $uid
+}
+
+function Test-AnyObj([string]$uid) {
+    if ([string]::IsNullOrEmpty($uid)) { return $true }
+    $u = Resolve-Uid $uid
+    if (-not $Obj.ContainsKey($u)) { return $false }
+    return ($Obj[$u].type -eq 'CpmiAnyObject')
+}
+
+function Test-Original([string]$uid) {
+    if ([string]::IsNullOrEmpty($uid)) { return $true }
+    $u = Resolve-Uid $uid
+    if (-not $Obj.ContainsKey($u)) { return $false }
+    $o = $Obj[$u]
+    return ($o.type -eq 'Global' -and $o.name -eq 'Original')
+}
+
+$GatewayTypes = @('simple-cluster', 'CpmiGatewayCluster', 'cluster-member', 'checkpoint-host', 'simple-gateway', 'CpmiClusterMember')
+
+# ---------------------------------------------------------------- IP math
+function ConvertTo-IpInt([string]$ip) {
+    if ([string]::IsNullOrEmpty($ip)) { return $null }
+    if ($ip -notmatch '^\s*\d{1,3}(\.\d{1,3}){3}\s*$') { return $null }
+    $p = $ip.Trim().Split('.')
+    foreach ($o in $p) { if ([int]$o -gt 255) { return $null } }
+    return ([int64]$p[0] * 16777216) + ([int64]$p[1] * 65536) + ([int64]$p[2] * 256) + [int64]$p[3]
+}
+
+function ConvertTo-IpText([int64]$n) {
+    $a = [int64][Math]::Floor([double]$n / 16777216)
+    $b = ([int64][Math]::Floor([double]$n / 65536)) % 256
+    $c = ([int64][Math]::Floor([double]$n / 256)) % 256
+    $d = $n % 256
+    return ('{0}.{1}.{2}.{3}' -f $a, $b, $c, $d)
+}
+
+function New-Range([int64]$s, [int64]$e) {
+    return [pscustomobject]@{ S = $s; E = $e }
+}
+
+function Get-NetRange([string]$ip, $len) {
+    $i = ConvertTo-IpInt $ip
+    if ($null -eq $i -or $null -eq $len -or [string]$len -eq '') { return $null }
+    $size = [int64][Math]::Pow(2, 32 - [int]$len)
+    $s = [int64]([Math]::Floor([double]$i / [double]$size) * $size)
+    return New-Range $s ($s + $size - 1)
+}
+
+# Address info used for zone calculation: Any / Unknown / list of IP ranges
+$RangeCache = @{}
+function Get-AddrInfo([string]$uid, [int]$depth = 0) {
+    if ($RangeCache.ContainsKey($uid)) { return $RangeCache[$uid] }
+    # External = FQDN or feed: no fixed IP, assumed to be on the Internet side
+    $res = [pscustomobject]@{ Any = $false; Unknown = $false; External = $false; Ranges = (New-Object System.Collections.ArrayList) }
+    $RangeCache[$uid] = $res
+    if (-not $Obj.ContainsKey($uid) -or $depth -gt 20) { $res.Unknown = $true; return $res }
+    $o = $Obj[$uid]
+    $t = [string]$o.type
+    if ($t -eq 'CpmiAnyObject') { $res.Any = $true }
+    elseif ($t -eq 'host') {
+        $r = Get-NetRange $o.'ipv4-address' 32
+        if ($r) { [void]$res.Ranges.Add($r) } else { $res.Unknown = $true }
+    }
+    elseif ($t -eq 'network') {
+        $r = Get-NetRange $o.subnet4 $o.'mask-length4'
+        if ($r) { [void]$res.Ranges.Add($r) } else { $res.Unknown = $true }
+    }
+    elseif ($t -eq 'address-range') {
+        $s = ConvertTo-IpInt $o.'ipv4-address-first'
+        $e = ConvertTo-IpInt $o.'ipv4-address-last'
+        if ($null -ne $s -and $null -ne $e) { [void]$res.Ranges.Add((New-Range $s $e)) } else { $res.Unknown = $true }
+    }
+    elseif ($GatewayTypes -contains $t) {
+        $ip = $o.'ipv4-address'
+        if (-not $ip) { $ip = $o.'ip-address' }
+        $r = Get-NetRange $ip 32
+        if ($r) { [void]$res.Ranges.Add($r) } else { $res.Unknown = $true }
+    }
+    elseif ($t -eq 'dns-domain' -or $t -eq 'network-feed') { $res.External = $true }
+    elseif ($t -eq 'group') {
+        foreach ($m in $o.members) {
+            $mi = Get-AddrInfo (Resolve-Uid ([string]$m)) ($depth + 1)
+            if ($mi.Any) { $res.Any = $true }
+            if ($mi.Unknown) { $res.Unknown = $true }
+            if ($mi.External) { $res.External = $true }
+            foreach ($r in $mi.Ranges) { [void]$res.Ranges.Add($r) }
+        }
+    }
+    elseif ($t -eq 'access-role') {
+        $nets = $o.networks
+        if ($null -eq $nets -or $nets -is [string]) { $res.Any = $true }
+        else {
+            foreach ($nw in $nets) {
+                $nwUid = [string]$nw.uid
+                if (-not $nwUid) { $res.Unknown = $true; continue }
+                if (-not $Obj.ContainsKey($nwUid)) { $Obj[$nwUid] = $nw }
+                $mi = Get-AddrInfo $nwUid ($depth + 1)
+                if ($mi.Any) { $res.Any = $true }
+                if ($mi.Unknown) { $res.Unknown = $true }
+                if ($mi.External) { $res.External = $true }
+                foreach ($r in $mi.Ranges) { [void]$res.Ranges.Add($r) }
+            }
+        }
+    }
+    else { $res.Unknown = $true }
+    return $res
+}
+
+# ---------------------------------------------------------------- cluster & zones
+if ($GwList.Count -eq 0) { throw 'No CpmiGatewayCluster object found (is the *_gateway_objects.json file in the folder?).' }
+if ($ClusterName) {
+    $Gw = $GwList | Where-Object { $_.name -eq $ClusterName } | Select-Object -First 1
+    if ($null -eq $Gw) { throw "Cluster '$ClusterName' not found." }
+}
+elseif ($GwList.Count -gt 1) {
+    throw ("Several clusters found ({0}). Use -ClusterName." -f (($GwList | ForEach-Object { $_.name }) -join ', '))
+}
+else { $Gw = $GwList[0] }
+
+$TargetUids = @{}
+$TargetUids[[string]$Gw.uid] = 1
+foreach ($e in $ObjList) {
+    if (($e.type -eq 'simple-cluster' -or $e.type -eq 'CpmiGatewayCluster') -and $e.name -eq $Gw.name) { $TargetUids[[string]$e.uid] = 1 }
+    if ($e.type -eq 'cluster-member' -and [string]$e.'cluster-uid' -eq [string]$Gw.uid) { $TargetUids[[string]$e.uid] = 1 }
+}
+foreach ($mn in $Gw.'cluster-member-names') {
+    $mn = [string]$mn
+    if ($ObjByName.ContainsKey($mn)) { $TargetUids[$ObjByName[$mn]] = 1 }
+}
+
+$ZoneNets = New-Object System.Collections.ArrayList
+$ZoneIfIp = @{}
+$ZoneByIf = @{}
+$InternetZone = $null
+
+foreach ($itf in $Gw.interfaces) {
+    $ifName = [string]$itf.'interface-name'
+    if (-not $ifName) { continue }
+    $zn = Get-SafeName ($ZonePrefix + $ifName) 'zone' ('if:' + $ifName)
+    $ZoneByIf[$ifName] = $zn
+    $ifIp = [string]$itf.'ipv4-address'
+    if ($ifIp -and -not $ZoneIfIp.ContainsKey($zn)) { $ZoneIfIp[$zn] = $ifIp }
+    $r = Get-NetRange $ifIp $itf.'ipv4-mask-length'
+    if ($r) {
+        [void]$ZoneNets.Add([pscustomobject]@{ Zone = $zn; S = $r.S; E = $r.E; Size = ($r.E - $r.S); Why = "interface $ifName subnet" })
+    }
+    $topo = $itf.topology
+    if ($topo) {
+        if ($topo.'leads-to-internet' -eq $true) {
+            if (-not $InternetZone) { $InternetZone = $zn }
+            else { Add-Report 'WARN' 'zones' $ifName "Several interfaces lead to the Internet; '$InternetZone' is used as default zone." }
+        }
+        $sn = $topo.'leads-to-specific-network'
+        if ($sn -and $sn.uid) {
+            $snUid = [string]$sn.uid
+            if (-not $Obj.ContainsKey($snUid)) { $Obj[$snUid] = $sn }
+            $info = Get-AddrInfo $snUid
+            foreach ($rr in $info.Ranges) {
+                [void]$ZoneNets.Add([pscustomobject]@{ Zone = $zn; S = $rr.S; E = $rr.E; Size = ($rr.E - $rr.S); Why = "topology of $ifName : $($sn.name)" })
+            }
+            if ($info.Unknown) { Add-Report 'WARN' 'zones' $ifName "Topology object '$($sn.name)' could not be fully resolved to IP ranges." }
+        }
+    }
+}
+# ---------------------------------------------------------------- optional routing table
+# Accepts the output of "ip route show" (Gaia Expert mode) or "netstat -rn".
+$script:RouteCount = 0
+if ($RoutesFile) {
+    $rf = (Resolve-Path -Path $RoutesFile).Path
+    $skipKinds = @('blackhole', 'unreachable', 'prohibit', 'throw', 'broadcast', 'local', 'multicast', 'nat', 'anycast')
+    foreach ($line in [System.IO.File]::ReadAllLines($rf)) {
+        $l = $line.Trim()
+        if (-not $l) { continue }
+        $tok = @($l -split '\s+')
+        $dest = $null; $len = $null; $dev = $null
+
+        if ($l -match '\bdev\s+(\S+)') {
+            # "ip route show" format
+            $dev = $Matches[1]
+            $first = $tok[0]
+            if ($skipKinds -contains $first) { continue }
+            if ($first -eq 'default') { $dest = '0.0.0.0'; $len = 0 }
+            elseif ($first -match '^(\d+\.\d+\.\d+\.\d+)(/(\d+))?$') {
+                $dest = $Matches[1]
+                if ($Matches[3]) { $len = [int]$Matches[3] } else { $len = 32 }
+            }
+            else { continue }
+        }
+        elseif ($tok.Count -ge 8 -and $tok[0] -match '^\d+\.\d+\.\d+\.\d+$' -and $tok[2] -match '^\d+\.\d+\.\d+\.\d+$') {
+            # "netstat -rn" format: Destination Gateway Genmask Flags MSS Window irtt Iface
+            $dest = $tok[0]
+            $dev = $tok[$tok.Count - 1]
+            $mask = ConvertTo-IpInt $tok[2]
+            $len = 0
+            for ($bit = 31; $bit -ge 0; $bit--) { if (($mask -band ([int64]1 -shl $bit)) -ne 0) { $len++ } }
+        }
+        else { continue }
+
+        if ($dev -eq 'lo') { continue }
+        if ($ZoneByIf.ContainsKey($dev)) { $zn = $ZoneByIf[$dev] }
+        else {
+            $zn = Get-SafeName ($ZonePrefix + $dev) 'zone' ('if:' + $dev)
+            $ZoneByIf[$dev] = $zn
+            Add-Report 'WARN' 'zones' $dev "Routes use interface '$dev', which is not in the Check Point cluster topology: new zone '$zn' proposed."
+        }
+
+        if ($len -eq 0) {
+            if ($InternetZone -and $InternetZone -ne $zn) {
+                Add-Report 'WARN' 'zones' $dev "Default route goes through $zn but the cluster topology marks $InternetZone as Internet: $zn is used as default zone."
+            }
+            $InternetZone = $zn
+            continue
+        }
+        $r = Get-NetRange $dest $len
+        if ($r) {
+            [void]$ZoneNets.Add([pscustomobject]@{ Zone = $zn; S = $r.S; E = $r.E; Size = ($r.E - $r.S); Why = "route $dest/$len dev $dev" })
+            $script:RouteCount++
+        }
+    }
+    if ($script:RouteCount -eq 0 -and -not $InternetZone) {
+        Add-Report 'WARN' 'zones' $RoutesFile 'No usable route found in the routes file (expected "ip route show" or "netstat -rn" output).'
+    }
+}
+
+if ($ZoneNets.Count -eq 0) { Add-Report 'ERROR' 'zones' $Gw.name 'No interface/topology found: all rules will use zone any.' }
+if (-not $InternetZone) { Add-Report 'WARN' 'zones' $Gw.name 'No interface marked as leading to the Internet: addresses outside known networks get zone any.' }
+
+function Get-ZonesFor($uids) {
+    # returns $null (= any) or an array of zone names
+    $list = @($uids)
+    if ($list.Count -eq 0 -or $ZoneNets.Count -eq 0) { return $null }
+    $zones = @{}
+    foreach ($u in $list) {
+        $info = Get-AddrInfo ([string]$u)
+        if ($info.Any -or $info.Unknown) { return $null }
+        if ($info.External) {
+            if ($InternetZone) { $zones[$InternetZone] = 1 } else { return $null }
+        }
+        elseif ($info.Ranges.Count -eq 0) { return $null }
+        foreach ($r in $info.Ranges) {
+            $best = $null
+            foreach ($n in $ZoneNets) {
+                if ($n.S -le $r.S -and $n.E -ge $r.E) {
+                    if ($null -eq $best -or $n.Size -lt $best.Size) { $best = $n }
+                }
+            }
+            if ($best) { $zones[$best.Zone] = 1 }
+            else {
+                foreach ($n in $ZoneNets) { if ($n.S -le $r.E -and $n.E -ge $r.S) { $zones[$n.Zone] = 1 } }
+                if ($InternetZone) { $zones[$InternetZone] = 1 } else { return $null }
+            }
+        }
+    }
+    $arr = @($zones.Keys | Sort-Object)
+    if ($arr.Count -eq 0) { return $null }
+    return , $arr
+}
+
+# ---------------------------------------------------------------- site-to-site VPN
+$L_Vpn = New-Object 'System.Collections.Generic.List[string]'
+$script:VpnTunnels = 0
+$script:TunnelNo = $TunnelStart - 1
+$VpnZoneName = Get-SafeName $VpnZone 'zone' 'vpn-zone'
+$EncMap = @{ 'aes-128' = 'aes-128-cbc'; 'aes-192' = 'aes-192-cbc'; 'aes-256' = 'aes-256-cbc'; '3des' = '3des'; 'aes-gcm-128' = 'aes-128-gcm'; 'aes-gcm-256' = 'aes-256-gcm' }
+$HashMap = @{ 'sha1' = 'sha1'; 'sha256' = 'sha256'; 'sha384' = 'sha384'; 'sha512' = 'sha512'; 'md5' = 'md5' }
+$VerMap = @{ 'ikev2 only' = 'ikev2'; 'prefer ikev2 but support ikev1' = 'ikev2-preferred'; 'ikev1 for ipv4 and ikev2 for ipv6 only' = 'ikev1' }
+
+function ConvertTo-PanDh([string]$g) {
+    if ($g -match '(\d+)') { return 'group' + $Matches[1] }
+    return $null
+}
+
+function ConvertTo-Cidrs([int64]$S, [int64]$E) {
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    $s = $S
+    while ($s -le $E) {
+        $len = 32
+        while ($len -gt 0) {
+            $bigger = [int64][Math]::Pow(2, 33 - $len)
+            if (($s % $bigger) -ne 0 -or ($s + $bigger - 1) -gt $E) { break }
+            $len--
+        }
+        $out.Add((ConvertTo-IpText $s) + '/' + $len)
+        $s = $s + [int64][Math]::Pow(2, 32 - $len)
+    }
+    return , $out
+}
+
+function Get-DomainUid($vd) {
+    if ($null -eq $vd) { return $null }
+    if ($vd -is [string]) { if ($vd) { return (Resolve-Uid $vd) } else { return $null } }
+    $u = [string]$vd.uid
+    if (-not $u) { return $null }
+    if (-not $Obj.ContainsKey($u)) { $Obj[$u] = $vd }
+    return $u
+}
+
+function Get-DomainCidrs([string]$uid, [string]$label) {
+    $list = New-Object 'System.Collections.Generic.List[string]'
+    if (-not $uid) { return , $list }
+    $info = Get-AddrInfo $uid
+    if ($info.Any) { Add-Report 'WARN' 'vpn' $label 'Encryption domain is Any: no proxy IDs or routes generated.'; return , $list }
+    if ($info.Unknown) { Add-Report 'WARN' 'vpn' $label 'Encryption domain partly unresolved: proxy IDs and routes may be incomplete.' }
+    foreach ($r in $info.Ranges) {
+        foreach ($c in (ConvertTo-Cidrs $r.S $r.E)) { if (-not $list.Contains($c)) { $list.Add($c) } }
+    }
+    return , $list
+}
+
+# local encryption domain (this cluster)
+$LocalGwObj = $ObjList | Where-Object { $_.type -eq 'simple-cluster' -and $TargetUids.ContainsKey([string]$_.uid) } | Select-Object -First 1
+$LocalDomType = ''
+$LocalCidrs = New-Object 'System.Collections.Generic.List[string]'
+if ($LocalGwObj) {
+    $LocalDomType = [string]$LocalGwObj.'vpn-settings'.'vpn-domain-type'
+    if ($LocalDomType -eq 'manual') {
+        $LocalCidrs = Get-DomainCidrs (Get-DomainUid $LocalGwObj.'vpn-settings'.'vpn-domain') 'local encryption domain'
+    }
+}
+if ($LocalCidrs.Count -eq 0) {
+    # "addresses behind gateway": internal interface subnets and topology networks
+    foreach ($n in $ZoneNets) {
+        if ($n.Zone -ne $InternetZone -and $n.Why -notlike 'route*') {
+            foreach ($c in (ConvertTo-Cidrs $n.S $n.E)) { if (-not $LocalCidrs.Contains($c)) { $LocalCidrs.Add($c) } }
+        }
+    }
+    if ($LocalCidrs.Count -gt 0) { Add-Report 'INFO' 'vpn' 'local encryption domain' "Local encryption domain taken from the internal interfaces/topology ($($LocalCidrs.Count) networks): check it matches what the peers expect." }
+}
+
+$VpnPeers = @{}
+$Communities = @($ObjList | Where-Object { [string]$_.type -like 'vpn-community-*' })
+foreach ($c in $Communities) {
+    $cn = [string]$c.name
+    if ([string]$c.type -eq 'vpn-community-remote-access') {
+        Add-Report 'INFO' 'vpn' $cn 'Remote access community not converted: rebuild it with GlobalProtect (portal, gateway, authentication, client settings).'
+        continue
+    }
+    $members = @()
+    foreach ($k in @('gateways', 'center-gateways', 'satellite-gateways')) { foreach ($g in $c.$k) { if ($g) { $members += $g } } }
+    foreach ($ss in $c.'shared-secrets') { if ($ss -and $ss.'external-gateway') { $members += $ss.'external-gateway' } }
+    $weIn = $false
+    $peers = [ordered]@{}
+    foreach ($g in $members) {
+        $gu = [string]$g.uid
+        if ($TargetUids.ContainsKey($gu) -or [string]$g.name -eq [string]$Gw.name) { $weIn = $true }
+        elseif ($gu -and -not $peers.Contains($gu)) { $peers[$gu] = $g }
+    }
+    if (-not $weIn) { Add-Report 'INFO' 'vpn' $cn 'Community does not include this cluster: skipped.'; continue }
+    if ($peers.Count -eq 0) { Add-Report 'WARN' 'vpn' $cn 'No peer found in this community (empty, or peers not in the export): nothing generated.'; continue }
+
+    # local domain override for this community
+    $commLocal = $LocalCidrs
+    foreach ($ov in $c.'override-vpn-domains') {
+        if ($ov -and $ov.gateway -and $TargetUids.ContainsKey([string]$ov.gateway.uid)) {
+            $ovc = Get-DomainCidrs (Get-DomainUid $ov.'vpn-domain') ("$cn local domain override")
+            if ($ovc.Count -gt 0) { $commLocal = $ovc }
+        }
+    }
+
+    # crypto profiles
+    $p1 = $c.'ike-phase-1'
+    $p2 = $c.'ike-phase-2'
+    $enc1 = $EncMap[[string]$p1.'encryption-algorithm']
+    $hash1 = $HashMap[[string]$p1.'data-integrity']
+    $dh1 = ConvertTo-PanDh ([string]$p1.'diffie-hellman-group')
+    $life1 = [string]$p1.'ike-p1-rekey-time'
+    if ($life1 -notmatch '^\d+$') { $life1 = '1440'; Add-Report 'REVIEW' 'vpn' $cn 'IKE phase 1 lifetime missing in the export: 1440 minutes used.' }
+    $enc2 = $EncMap[[string]$p2.'encryption-algorithm']
+    $hash2 = $HashMap[[string]$p2.'data-integrity']
+    $pfs = 'no-pfs'
+    if ($p2.'ike-p2-use-pfs' -eq $true) { $pfs = ConvertTo-PanDh ([string]$p2.'ike-p2-pfs-dh-grp') }
+    $life2 = [string]$p2.'ike-p2-rekey-time'
+    if ($life2 -notmatch '^\d+$') { $life2 = '3600'; Add-Report 'REVIEW' 'vpn' $cn 'IKE phase 2 lifetime missing in the export: 3600 seconds used.' }
+    if ([string]$c.'encryption-suite' -ne 'custom') { Add-Report 'REVIEW' 'vpn' $cn "Encryption suite '$($c.'encryption-suite')' (predefined): check the converted algorithms against the Check Point suite definition." }
+    if (-not $enc1 -or -not $hash1 -or -not $dh1 -or -not $enc2 -or -not $hash2 -or -not $pfs) {
+        Add-Report 'ERROR' 'vpn' $cn 'Unrecognised IKE/IPsec algorithm value: crypto profiles written with UNKNOWN, fix them before loading.'
+        if (-not $enc1) { $enc1 = 'UNKNOWN' }; if (-not $hash1) { $hash1 = 'UNKNOWN' }; if (-not $dh1) { $dh1 = 'UNKNOWN' }
+        if (-not $enc2) { $enc2 = 'UNKNOWN' }; if (-not $hash2) { $hash2 = 'UNKNOWN' }; if (-not $pfs) { $pfs = 'UNKNOWN' }
+    }
+    if ($dh1 -eq 'group2' -or $pfs -eq 'group2' -or $pfs -eq 'group5' -or $hash1 -eq 'sha1' -or $hash2 -eq 'sha1') {
+        Add-Report 'WARN' 'vpn' $cn 'Weak crypto (DH group 2/5 or SHA1) copied as-is so the tunnel comes up; plan an upgrade with the peer.'
+    }
+    $ikeP = Get-SafeName ('IKE-' + $cn) 'cryp' ('ike:' + [string]$c.uid)
+    $ipsP = Get-SafeName ('IPSEC-' + $cn) 'cryp' ('ipsec:' + [string]$c.uid)
+    $L_Vpn.Add('# ===== community ' + $cn + ' (' + [string]$c.type + ')')
+    $L_Vpn.Add('set network ike crypto-profiles ike-crypto-profiles ' + $ikeP + ' encryption ' + $enc1 + ' hash ' + $hash1 + ' dh-group ' + $dh1 + ' lifetime minutes ' + $life1)
+    $L_Vpn.Add('set network ike crypto-profiles ipsec-crypto-profiles ' + $ipsP + ' esp encryption ' + $enc2 + ' authentication ' + $hash2)
+    $L_Vpn.Add('set network ike crypto-profiles ipsec-crypto-profiles ' + $ipsP + ' dh-group ' + $pfs + ' lifetime seconds ' + $life2)
+
+    $ver = $VerMap[[string]$c.'encryption-method']
+    if (-not $ver) { $ver = 'ikev1'; Add-Report 'REVIEW' 'vpn' $cn "IKE version '$($c.'encryption-method')' not recognised: ikev1 used." }
+    $psk = ($c.'use-shared-secret' -eq $true)
+    if (-not $psk) { Add-Report 'REVIEW' 'vpn' $cn 'Community uses certificates, not a pre-shared key: configure certificate authentication on the IKE gateways (or agree a PSK with the peer).' }
+    if ([string]$c.'tunnel-granularity' -eq 'per_host') { Add-Report 'REVIEW' 'vpn' $cn 'Check Point negotiates one SA per host pair; proxy IDs are generated per subnet. Check what the peer expects.' }
+
+    foreach ($pu in $peers.Keys) {
+        $g = $peers[$pu]
+        $pn = [string]$g.name
+        $label = "$cn / $pn"
+        if ($VpnPeers.ContainsKey($pu)) { Add-Report 'WARN' 'vpn' $label "Peer already converted for community '$($VpnPeers[$pu])': skipped (one IKE gateway per peer)."; continue }
+        $peerIp = [string]$g.'ipv4-address'
+        if (-not $peerIp) { Add-Report 'ERROR' 'vpn' $label 'Peer has no IPv4 address in the export: skipped.'; continue }
+        $VpnPeers[$pu] = $cn
+        if ([string]$g.type -ne 'interoperable-device') { Add-Report 'REVIEW' 'vpn' $label "Peer is a Check Point gateway ($($g.type)): if it is migrated too, both ends must be changed together." }
+
+        # peer encryption domain
+        $peerDomType = [string]$g.'vpn-settings'.'vpn-domain-type'
+        $peerCidrs = New-Object 'System.Collections.Generic.List[string]'
+        if ($peerDomType -eq 'manual' -or -not $peerDomType) {
+            $peerCidrs = Get-DomainCidrs (Get-DomainUid $g.'vpn-settings'.'vpn-domain') $label
+        }
+        else { Add-Report 'REVIEW' 'vpn' $label "Peer encryption domain type '$peerDomType' cannot be calculated from the export: add proxy IDs and routes manually." }
+
+        $script:TunnelNo++
+        $tunIf = 'tunnel.' + $script:TunnelNo
+        $gwN = Get-SafeName ('GW-' + $pn) 'ikegw' $pu
+        $tunN = Get-SafeName ('VPN-' + $pn) 'tun' $pu
+        $L_Vpn.Add('# --- peer ' + $pn + '  ' + $peerIp)
+        $L_Vpn.Add('set network interface tunnel units ' + $tunIf + ' comment "' + (Clean-Text ('VPN to ' + $pn + ' (CP community ' + $cn + ')') 200) + '"')
+        $L_Vpn.Add('set zone ' + $VpnZoneName + ' network layer3 ' + $tunIf)
+        $L_Vpn.Add('set network virtual-router ' + $VirtualRouter + ' interface ' + $tunIf)
+        $L_Vpn.Add('set network ike gateway ' + $gwN + ' protocol version ' + $ver)
+        if ($ver -eq 'ikev1' -or $ver -eq 'ikev2-preferred') { $L_Vpn.Add('set network ike gateway ' + $gwN + ' protocol ikev1 ike-crypto-profile ' + $ikeP) }
+        if ($ver -eq 'ikev2' -or $ver -eq 'ikev2-preferred') { $L_Vpn.Add('set network ike gateway ' + $gwN + ' protocol ikev2 ike-crypto-profile ' + $ikeP) }
+        $L_Vpn.Add('set network ike gateway ' + $gwN + ' peer-address ip ' + $peerIp)
+        $locIp = ''
+        if ($InternetZone -and $ZoneIfIp.ContainsKey($InternetZone)) { $locIp = $ZoneIfIp[$InternetZone] }
+        $L_Vpn.Add('# TODO: set network ike gateway ' + $gwN + ' local-address interface ethernet1/X ip <PAN-OS outside IP/mask>   (Check Point outside IP was ' + $locIp + ')')
+        if ($psk) { $L_Vpn.Add('# TODO: set network ike gateway ' + $gwN + ' authentication pre-shared-key key <PRE-SHARED-KEY>') }
+        else { $L_Vpn.Add('# TODO: certificate authentication for ' + $gwN + ' (Check Point community used certificates)') }
+        $L_Vpn.Add('set network tunnel ipsec ' + $tunN + ' tunnel-interface ' + $tunIf)
+        $L_Vpn.Add('set network tunnel ipsec ' + $tunN + ' auto-key ike-gateway ' + $gwN)
+        $L_Vpn.Add('set network tunnel ipsec ' + $tunN + ' auto-key ipsec-crypto-profile ' + $ipsP)
+
+        $pxId = 0
+        foreach ($lc in $commLocal) {
+            foreach ($rc in $peerCidrs) {
+                $pxId++
+                $L_Vpn.Add('set network tunnel ipsec ' + $tunN + ' auto-key proxy-id p' + $pxId + ' local ' + $lc + ' remote ' + $rc + ' protocol any')
+            }
+        }
+        if ($pxId -eq 0) { Add-Report 'REVIEW' 'vpn' $label 'No proxy ID generated (local or peer encryption domain empty). Needed if the peer is policy-based.' }
+        if ($pxId -gt 250) { Add-Report 'WARN' 'vpn' $label "$pxId proxy IDs generated: check the PAN-OS limit for your model, consider summarising networks." }
+
+        $ri = 0
+        foreach ($rc in $peerCidrs) {
+            $ri++
+            $rn = Get-SafeName ('VPN-' + $pn + '-' + $ri) 'route' ($pu + ':' + $ri)
+            $L_Vpn.Add('set network virtual-router ' + $VirtualRouter + ' routing-table ip static-route ' + $rn + ' destination ' + $rc + ' interface ' + $tunIf)
+            # peer networks are placed in the VPN zone for the security rules
+            $cidrParts = $rc.Split('/')
+            $rr = Get-NetRange $cidrParts[0] ([int]$cidrParts[1])
+            if ($rr) { [void]$ZoneNets.Add([pscustomobject]@{ Zone = $VpnZoneName; S = $rr.S; E = $rr.E; Size = ($rr.E - $rr.S); Why = "encryption domain of VPN peer $pn" }) }
+        }
+        $script:VpnTunnels++
+    }
+}
+
+# zones file
+$L_Zone.Add('# Proposed zones, calculated from the Check Point cluster interfaces and topology' + $(if ($RoutesFile) { ' and the routes file.' } else { ' (no routes file given).' }))
+$L_Zone.Add('# The most specific network wins (a /24 route beats a /16 topology network); anything not listed goes to the Internet/default zone.')
+$L_Zone.Add('# Create these zones and bind your PAN-OS interfaces BEFORE loading 02_security_rules.txt and 03_nat_rules.txt.')
+$L_Zone.Add('# Replace ethernet1/X with the real PAN-OS interface, then remove the leading #.')
+$L_Zone.Add('#')
+$zoneNames = @($ZoneNets | ForEach-Object { $_.Zone } | Sort-Object -Unique)
+foreach ($z in $zoneNames) {
+    $mark = ''
+    if ($z -eq $InternetZone) { $mark = '   (Internet / default zone)' }
+    $L_Zone.Add("# zone $z$mark")
+    foreach ($n in ($ZoneNets | Where-Object { $_.Zone -eq $z })) {
+        $L_Zone.Add(('#    {0} - {1}   ({2})' -f (ConvertTo-IpText $n.S), (ConvertTo-IpText $n.E), $n.Why))
+    }
+    if ($z -eq $VpnZoneName) { $L_Zone.Add("# (zone $z and its tunnel interfaces are created in 04_vpn.txt)") }
+    else { $L_Zone.Add("# set zone $z network layer3 ethernet1/X") }
+    $L_Zone.Add('#')
+}
+
+# ---------------------------------------------------------------- tags
+$TagDone = @{}
+function Use-Tag([string]$name, [string]$comment) {
+    $t = Get-SafeName $name 'tag' ('tag:' + $name)
+    if (-not $TagDone.ContainsKey($t)) {
+        $TagDone[$t] = 1
+        $L_Tag.Add('set tag ' + $t + ' comments "' + (Clean-Text $comment 1000) + '"')
+    }
+    return $t
+}
+$RevTag = Use-Tag $ReviewTag 'Converted from Check Point: needs manual review (see report.csv)'
+
+# ---------------------------------------------------------------- address conversion
+$AddrCache = @{}
+$script:CntAddr = 0; $script:CntGrp = 0; $script:CntEdl = 0
+
+function Add-AddrLines([string]$n, [string]$body, $comment) {
+    $L_Obj.Add('set address ' + $n + ' ' + $body)
+    $d = Clean-Text $comment 255
+    if ($d) { $L_Obj.Add('set address ' + $n + ' description "' + $d + '"') }
+    $script:CntAddr++
+}
+
+function Get-WhyText($r) {
+    if ($r.Kind -eq 'user') { return 'access role (User-ID) cannot be used here' }
+    if ($r.Kind -eq 'any') { return 'Any' }
+    if ($r.IsEdl) { return 'EDL cannot be a group member' }
+    return $r.Why
+}
+
+function Convert-Addr([string]$uid) {
+    if ($AddrCache.ContainsKey($uid)) { return $AddrCache[$uid] }
+    $res = [pscustomobject]@{ Kind = 'unresolved'; Name = $null; IsEdl = $false; Users = @(); NetNames = @(); NetAny = $false; Why = '' }
+    $AddrCache[$uid] = $res
+    if (-not $Obj.ContainsKey($uid)) { $res.Why = "object '$uid' not found in export"; return $res }
+    $o = $Obj[$uid]
+    $t = [string]$o.type
+    $nm = [string]$o.name
+
+    if ($t -eq 'CpmiAnyObject') { $res.Kind = 'any' }
+    elseif ($t -eq 'host') {
+        if ($o.'ipv4-address') {
+            $n = Get-SafeName $nm 'addr' $uid
+            Add-AddrLines $n ('ip-netmask ' + $o.'ipv4-address' + '/32') $o.comments
+            $res.Kind = 'name'; $res.Name = $n
+        }
+        else { $res.Why = 'host without IPv4 address (IPv6 not handled)' }
+    }
+    elseif ($t -eq 'network') {
+        if ($o.subnet4 -and $null -ne $o.'mask-length4') {
+            $n = Get-SafeName $nm 'addr' $uid
+            Add-AddrLines $n ('ip-netmask ' + $o.subnet4 + '/' + $o.'mask-length4') $o.comments
+            $res.Kind = 'name'; $res.Name = $n
+        }
+        else { $res.Why = 'network without IPv4 subnet (IPv6 not handled)' }
+    }
+    elseif ($t -eq 'address-range') {
+        if ($o.'ipv4-address-first' -and $o.'ipv4-address-last') {
+            $n = Get-SafeName $nm 'addr' $uid
+            Add-AddrLines $n ('ip-range ' + $o.'ipv4-address-first' + '-' + $o.'ipv4-address-last') $o.comments
+            $res.Kind = 'name'; $res.Name = $n
+        }
+        else { $res.Why = 'range without IPv4 bounds' }
+    }
+    elseif ($t -eq 'dns-domain') {
+        $fq = $nm.TrimStart('.')
+        $n = Get-SafeName $fq 'addr' $uid
+        Add-AddrLines $n ('fqdn ' + $fq) $o.comments
+        if ($o.'is-sub-domain' -eq $true) {
+            Add-Report 'WARN' 'address' $nm "Check Point matches sub-domains of '$fq'; a PAN-OS FQDN object only resolves '$fq' itself. Consider an EDL of type domain or URL filtering."
+        }
+        $res.Kind = 'name'; $res.Name = $n
+    }
+    elseif ($GatewayTypes -contains $t) {
+        $ip = $o.'ipv4-address'
+        if (-not $ip) { $ip = $o.'ip-address' }
+        if ($ip) {
+            $n = Get-SafeName $nm 'addr' $uid
+            Add-AddrLines $n ('ip-netmask ' + $ip + '/32') ('Check Point gateway object (' + $t + ')')
+            Add-Report 'INFO' 'address' $nm "Gateway object converted to its main IP $ip only. Rules to/from the firewall itself may need an interface management profile instead."
+            $res.Kind = 'name'; $res.Name = $n
+        }
+        else { $res.Why = 'gateway object without IP' }
+    }
+    elseif ($t -eq 'group') {
+        $members = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($m in $o.members) {
+            $mu = Resolve-Uid ([string]$m)
+            $mr = Convert-Addr $mu
+            if ($mr.Kind -eq 'name' -and -not $mr.IsEdl) {
+                if (-not $members.Contains($mr.Name)) { $members.Add($mr.Name) }
+            }
+            else {
+                Add-Report 'WARN' 'address-group' $nm ("Member '{0}' left out: {1}" -f (Get-ObjName $mu), (Get-WhyText $mr))
+            }
+        }
+        if ($members.Count -gt 0) {
+            $n = Get-SafeName $nm 'addr' $uid
+            $L_Obj.Add('set address-group ' + $n + ' static ' + (Format-Members $members))
+            $d = Clean-Text $o.comments 255
+            if ($d) { $L_Obj.Add('set address-group ' + $n + ' description "' + $d + '"') }
+            $script:CntGrp++
+            $res.Kind = 'name'; $res.Name = $n
+        }
+        else { $res.Why = 'group has no convertible member' }
+    }
+    elseif ($t -eq 'network-feed') {
+        $n = Get-SafeName $nm 'addr' $uid
+        $url = (([string]$o.'feed-url') -replace '"', '').Trim()
+        $L_Obj.Add('set external-list ' + $n + ' type ip url "' + $url + '"')
+        if ($url -match '\?') { Add-Report 'REVIEW' 'external-list' $nm "The feed URL contains '?', which the PAN-OS CLI may read as a help request: enter this URL in the web interface instead." }
+        $L_Obj.Add('set external-list ' + $n + ' type ip recurring hourly')
+        Add-Report 'WARN' 'external-list' $nm ("Network feed converted to an IP External Dynamic List. Check that the feed is one IP/range per line (Check Point format: '{0}', delimiter '{1}', column {2}) and that the firewall can reach the URL." -f $o.'feed-format', $o.'fields-delimiter', $o.'data-column')
+        $script:CntEdl++
+        $res.Kind = 'name'; $res.Name = $n; $res.IsEdl = $true
+    }
+    elseif ($t -eq 'access-role') {
+        $users = New-Object 'System.Collections.Generic.List[string]'
+        $uList = $o.users
+        if ($null -ne $uList -and -not ($uList -is [string])) {
+            foreach ($usr in $uList) {
+                $v = [string]$usr.dn
+                if (-not $v) { $v = [string]$usr.name }
+                if ($v) { $users.Add('"' + (Clean-Text $v 500) + '"') }
+            }
+        }
+        $netNames = New-Object 'System.Collections.Generic.List[string]'
+        $nets = $o.networks
+        if ($null -eq $nets -or $nets -is [string]) { $res.NetAny = $true }
+        else {
+            foreach ($nw in $nets) {
+                $nwUid = [string]$nw.uid
+                if (-not $nwUid) { continue }
+                if (-not $Obj.ContainsKey($nwUid)) { $Obj[$nwUid] = $nw }
+                $nr = Convert-Addr $nwUid
+                if ($nr.Kind -eq 'name') { $netNames.Add($nr.Name) }
+            }
+        }
+        $res.Kind = 'user'; $res.Users = @($users); $res.NetNames = @($netNames)
+        Add-Report 'WARN' 'access-role' $nm 'Access role converted to source-user (AD DN as written in Check Point) + networks. Requires User-ID on PAN-OS; check the user/group format matches your User-ID mapping.'
+    }
+    else {
+        $res.Why = "type '$t' has no automatic PAN-OS equivalent"
+    }
+    return $res
+}
+
+# ---------------------------------------------------------------- service conversion
+$SvcCache = @{}
+$SvcPort = @{}
+$SvcGroupNames = @{}
+$script:CntSvc = 0; $script:CntSvcGrp = 0
+$ProtoApp = @{ '47' = 'gre'; '50' = 'ipsec-esp'; '51' = 'ipsec-ah'; '89' = 'ospf'; '112' = 'vrrp'; '103' = 'pim'; '2' = 'igmp'; '4' = 'ip-in-ip' }
+
+function New-SvcResult {
+    return [pscustomobject]@{
+        Any      = $false
+        Services = (New-Object 'System.Collections.Generic.List[string]')
+        Apps     = (New-Object 'System.Collections.Generic.List[string]')
+        Bad      = (New-Object 'System.Collections.Generic.List[string]')
+    }
+}
+
+function Convert-Svc([string]$uid) {
+    if ($SvcCache.ContainsKey($uid)) { return $SvcCache[$uid] }
+    $res = New-SvcResult
+    $SvcCache[$uid] = $res
+    if (-not $Obj.ContainsKey($uid)) { $res.Bad.Add("service '$uid' not found in export"); return $res }
+    $o = $Obj[$uid]
+    $t = [string]$o.type
+    $nm = [string]$o.name
+
+    if ($t -eq 'CpmiAnyObject') { $res.Any = $true }
+    elseif ($t -eq 'service-tcp' -or $t -eq 'service-udp') {
+        $port = ([string]$o.port).Trim()
+        if ($port -match '^\d+(-\d+)?$') {
+            $proto = 'tcp'
+            if ($t -eq 'service-udp') { $proto = 'udp' }
+            $n = Get-SafeName $nm 'svc' $uid
+            $L_Obj.Add('set service ' + $n + ' protocol ' + $proto + ' port ' + $port)
+            $d = Clean-Text $o.comments 255
+            if ($d) { $L_Obj.Add('set service ' + $n + ' description "' + $d + '"') }
+            $SvcPort[$uid] = $port
+            $script:CntSvc++
+            $res.Services.Add($n)
+        }
+        else { $res.Bad.Add("$nm : port format '$port' not handled") }
+    }
+    elseif ($t -eq 'service-icmp') {
+        $app = 'icmp'
+        if ([string]$o.'icmp-type' -eq '8' -or [string]$o.'icmp-type' -eq '0') { $app = 'ping' }
+        $res.Apps.Add($app)
+        Add-Report 'INFO' 'service' $nm "ICMP service (type $($o.'icmp-type')) mapped to App-ID '$app'."
+    }
+    elseif ($t -eq 'service-other') {
+        $p = [string]$o.'ip-protocol'
+        if ($ProtoApp.ContainsKey($p)) {
+            $res.Apps.Add($ProtoApp[$p])
+            Add-Report 'INFO' 'service' $nm "IP protocol $p mapped to App-ID '$($ProtoApp[$p])'."
+        }
+        else { $res.Bad.Add("$nm : IP protocol '$p' has no automatic App-ID mapping") }
+    }
+    elseif ($t -eq 'service-group') {
+        foreach ($m in $o.members) {
+            $mr = Convert-Svc (Resolve-Uid ([string]$m))
+            if ($mr.Any) { $res.Any = $true }
+            foreach ($x in $mr.Services) { if (-not $res.Services.Contains($x)) { $res.Services.Add($x) } }
+            foreach ($x in $mr.Apps) { if (-not $res.Apps.Contains($x)) { $res.Apps.Add($x) } }
+            foreach ($x in $mr.Bad) { $res.Bad.Add($x) }
+        }
+        if (-not $res.Any -and $res.Apps.Count -eq 0 -and $res.Bad.Count -eq 0 -and $res.Services.Count -gt 0) {
+            $n = Get-SafeName $nm 'svc' $uid
+            $L_Obj.Add('set service-group ' + $n + ' members ' + (Format-Members $res.Services))
+            $SvcGroupNames[$n] = 1
+            $script:CntSvcGrp++
+            $res.Services.Clear()
+            $res.Services.Add($n)
+        }
+        elseif ($res.Apps.Count -gt 0) {
+            Add-Report 'INFO' 'service-group' $nm 'Group mixes ports and ICMP/IP-protocol services: not created as a group, its members are used directly in rules.'
+        }
+    }
+    else { $res.Bad.Add("$nm : service type '$t' has no automatic PAN-OS equivalent") }
+    return $res
+}
+
+# ---------------------------------------------------------------- convert all objects first (stable order)
+$AddrTypes = @('host', 'network', 'address-range', 'dns-domain', 'group', 'network-feed')
+$SvcTypes = @('service-tcp', 'service-udp', 'service-group')
+foreach ($e in @($ObjList)) {
+    $u = [string]$e.uid
+    if ($AddrTypes -contains [string]$e.type) { [void](Convert-Addr $u) }
+    elseif ($SvcTypes -contains [string]$e.type) { [void](Convert-Svc $u) }
+}
+
+# ---------------------------------------------------------------- cell resolution for rules
+function Resolve-AddrCell($cell) {
+    $c = [pscustomobject]@{
+        Any    = $false
+        Names  = (New-Object 'System.Collections.Generic.List[string]')
+        Users  = (New-Object 'System.Collections.Generic.List[string]')
+        Uids   = (New-Object 'System.Collections.Generic.List[string]')
+        Bad    = (New-Object 'System.Collections.Generic.List[string]')
+        UserNetAny = $false
+    }
+    foreach ($x in $cell) {
+        $u = Resolve-Uid ([string]$x)
+        $r = Convert-Addr $u
+        if ($r.Kind -eq 'any') { $c.Any = $true }
+        elseif ($r.Kind -eq 'name') {
+            if (-not $c.Names.Contains($r.Name)) { $c.Names.Add($r.Name) }
+            $c.Uids.Add($u)
+        }
+        elseif ($r.Kind -eq 'user') {
+            foreach ($usr in $r.Users) { if (-not $c.Users.Contains($usr)) { $c.Users.Add($usr) } }
+            if ($r.NetAny) { $c.UserNetAny = $true }
+            foreach ($nn in $r.NetNames) { if (-not $c.Names.Contains($nn)) { $c.Names.Add($nn) } }
+            $c.Uids.Add($u)
+        }
+        else { $c.Bad.Add((Get-ObjName $u) + ' (' + $r.Why + ')') }
+    }
+    return $c
+}
+
+function Resolve-SvcCell($cell) {
+    $c = New-SvcResult
+    foreach ($x in $cell) {
+        $s = Convert-Svc (Resolve-Uid ([string]$x))
+        if ($s.Any) { $c.Any = $true }
+        foreach ($n in $s.Services) { if (-not $c.Services.Contains($n)) { $c.Services.Add($n) } }
+        foreach ($n in $s.Apps) { if (-not $c.Apps.Contains($n)) { $c.Apps.Add($n) } }
+        foreach ($n in $s.Bad) { $c.Bad.Add($n) }
+    }
+    return $c
+}
+
+function Test-InstallOn($list) {
+    $count = 0
+    foreach ($x in $list) {
+        $count++
+        $u = Resolve-Uid ([string]$x)
+        if ($TargetUids.ContainsKey($u)) { return $true }
+        # "Policy Targets" (Global) and "All"/"Any" (used on automatic NAT rules) mean every gateway of the package
+        if ($Obj.ContainsKey($u) -and ($Obj[$u].name -eq 'Policy Targets' -or $Obj[$u].type -eq 'CpmiAnyObject')) { return $true }
+    }
+    return ($count -eq 0)
+}
+
+function Get-SectionTag($sections, [int]$num) {
+    foreach ($s in $sections) {
+        $sf = $s.'from'
+        $st = $s.'to'
+        if ($null -ne $sf -and $null -ne $st -and [int]$sf -le $num -and [int]$st -ge $num -and $s.name) {
+            return (Use-Tag ([string]$s.name) 'Check Point section')
+        }
+    }
+    return $null
+}
+
+# ---------------------------------------------------------------- NAT pre-pass: public (pre-NAT) address of servers published with static NAT
+$NatData = @()
+if ($NatSets.Count -eq 1) { $NatData = @($NatSets[0].Data) }
+$NatRules = @($NatData | Where-Object { $_.type -eq 'nat-rule' } | Sort-Object { [int]$_.'rule-number' })
+$NatSections = @($NatData | Where-Object { $_.type -eq 'nat-section' })
+
+# Automatic NAT: the public IP is stored inside the object (nat-settings). When a rule uses the same object as
+# original and translated value, a "twin" object holding the public IP is created and used instead.
+function Get-NatTwinUid([string]$uid, [bool]$asHost = $false) {
+    # $asHost: hide NAT always translates to ONE address, even for a network object
+    if (-not $Obj.ContainsKey($uid)) { return $null }
+    $o = $Obj[$uid]
+    $ns = $o.'nat-settings'
+    if ($null -eq $ns -or -not $ns.'ipv4-address') { return $null }
+    $tw = $uid + ':nat'
+    if ($asHost) { $tw = $uid + ':hide' }
+    if (-not $Obj.ContainsKey($tw)) {
+        $twName = [string]$o.name + '_NAT'
+        if ($asHost) { $twName = [string]$o.name + '_HIDE' }
+        if ([string]$o.type -eq 'network' -and -not $asHost) {
+            $Obj[$tw] = [pscustomobject]@{ uid = $tw; name = $twName; type = 'network'; subnet4 = [string]$ns.'ipv4-address'; 'mask-length4' = $o.'mask-length4'; comments = 'Public address (Check Point automatic NAT)' }
+        }
+        else {
+            $Obj[$tw] = [pscustomobject]@{ uid = $tw; name = $twName; type = 'host'; 'ipv4-address' = [string]$ns.'ipv4-address'; comments = 'Public address (Check Point automatic NAT)' }
+        }
+    }
+    return $tw
+}
+
+$NatPub = @{}
+foreach ($nr in $NatRules) {
+    if ($nr.enabled -eq $false) { continue }
+    if (-not (Test-InstallOn $nr.'install-on')) { continue }
+    $td = [string]$nr.'translated-destination'
+    $od = [string]$nr.'original-destination'
+    if ((Test-Original $td) -or (Test-AnyObj $od)) { continue }
+    $tdU = Resolve-Uid $td
+    $odU = Resolve-Uid $od
+    if ($tdU -eq $odU) {
+        $tw = Get-NatTwinUid $tdU
+        if ($tw) { $odU = $tw } else { continue }
+    }
+    if (-not $NatPub.ContainsKey($tdU)) { $NatPub[$tdU] = New-Object 'System.Collections.Generic.List[string]' }
+    if (-not $NatPub[$tdU].Contains($odU)) { $NatPub[$tdU].Add($odU) }
+}
+
+# public addresses for an object, looking inside groups too
+function Get-NatPubFor([string]$uid, [int]$depth = 0) {
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    if ($depth -gt 20) { return , $out }
+    if ($NatPub.ContainsKey($uid)) { foreach ($x in $NatPub[$uid]) { if (-not $out.Contains($x)) { $out.Add($x) } } }
+    if ($Obj.ContainsKey($uid) -and [string]$Obj[$uid].type -eq 'group') {
+        foreach ($m in $Obj[$uid].members) {
+            foreach ($x in (Get-NatPubFor (Resolve-Uid ([string]$m)) ($depth + 1))) { if (-not $out.Contains($x)) { $out.Add($x) } }
+        }
+    }
+    return , $out
+}
+
+# published servers (real address ranges), to detect servers covered by a broader network in a rule
+$NatPubRanges = @()
+foreach ($ru in @($NatPub.Keys)) {
+    $ri = Get-AddrInfo $ru
+    if ($ri.Any -or $ri.Unknown -or $ri.Ranges.Count -eq 0) { continue }
+    $NatPubRanges += [pscustomobject]@{ Real = $ru; Ranges = $ri.Ranges; Pubs = $NatPub[$ru] }
+}
+
+# published servers whose real address is inside $uid (a network, range or group), but not the object itself
+function Get-NatCovered([string]$uid) {
+    $out = New-Object System.Collections.ArrayList
+    $di = Get-AddrInfo $uid
+    if ($di.Any -or $di.Ranges.Count -eq 0) { return , $out }
+    foreach ($np in $NatPubRanges) {
+        if ($np.Real -eq $uid) { continue }
+        $inside = $true
+        foreach ($rr in $np.Ranges) {
+            $hit = $false
+            foreach ($dr in $di.Ranges) { if ($dr.S -le $rr.S -and $dr.E -ge $rr.E) { $hit = $true; break } }
+            if (-not $hit) { $inside = $false; break }
+        }
+        if ($inside) { [void]$out.Add($np) }
+    }
+    return , $out
+}
+
+# ---------------------------------------------------------------- security rules
+$AccData = @($AccessSets[0].Data)
+$AccRules = @($AccData | Where-Object { $_.type -eq 'access-rule' } | Sort-Object { [int]$_.'rule-number' })
+$AccSections = @($AccData | Where-Object { $_.type -eq 'access-section' })
+
+$script:SecIn = 0; $script:SecOut = 0; $script:SecSkipped = 0; $script:SecReview = 0; $script:SecDisabledByUs = 0
+
+foreach ($r in $AccRules) {
+    $script:SecIn++
+    $num = [int]$r.'rule-number'
+    $label = "#$num"
+    if ($r.name) { $label = "#$num $($r.name)" }
+
+    if (-not (Test-InstallOn $r.'install-on')) {
+        Add-Report 'INFO' 'security-rule' $label 'Skipped: not installed on this cluster.'
+        $script:SecSkipped++
+        continue
+    }
+
+    $review = New-Object 'System.Collections.Generic.List[string]'
+    $disable = ($r.enabled -eq $false)
+    $forcedOff = $false
+    $negSrc = ($r.'source-negate' -eq $true)
+    $negDst = ($r.'destination-negate' -eq $true)
+
+    $src = Resolve-AddrCell $r.source
+    $dst = Resolve-AddrCell $r.destination
+    $svc = Resolve-SvcCell $r.service
+
+    foreach ($b in $src.Bad) { $review.Add("source element left out: $b") }
+    foreach ($b in $dst.Bad) { $review.Add("destination element left out: $b") }
+    foreach ($b in $svc.Bad) { $review.Add("service element left out: $b") }
+
+    # action
+    $actName = Get-ObjName (Resolve-Uid ([string]$r.action))
+    $act = 'deny'
+    if ($actName -eq 'Accept') { $act = 'allow' }
+    elseif ($actName -eq 'Drop') { $act = 'drop' }
+    elseif ($actName -eq 'Reject') { $act = 'reset-both' }
+    else { $review.Add("action '$actName' has no equivalent: set to deny and disabled"); $forcedOff = $true }
+
+    # columns PAN-OS cannot express
+    if ($r.'service-negate' -eq $true) { $review.Add('negated service cannot be expressed on PAN-OS: rule disabled'); $forcedOff = $true }
+    foreach ($v in $r.vpn) { if (-not (Test-AnyObj ([string]$v))) { $review.Add("VPN column '" + (Get-ObjName (Resolve-Uid ([string]$v))) + "' dropped: peer networks are placed in zone $VpnZoneName through their encryption domain, check the zones of this rule") } }
+    foreach ($tm in $r.time) { if (-not (Test-AnyObj ([string]$tm))) { $review.Add("time object '" + (Get-ObjName (Resolve-Uid ([string]$tm))) + "' not converted (use a PAN-OS schedule)") } }
+    foreach ($ct in $r.content) { if (-not (Test-AnyObj ([string]$ct))) { $review.Add("content/data type '" + (Get-ObjName (Resolve-Uid ([string]$ct))) + "' not converted") } }
+    if ($r.'content-negate' -eq $true) { $review.Add('negated content not converted') }
+    if ($r.'service-resource') { $review.Add("service resource '$($r.'service-resource')' not converted") }
+    if ($src.Users.Count -gt 0 -and $src.UserNetAny -and $src.Names.Count -gt 0) {
+        $review.Add('cell mixes addresses and an access role valid from any network: PAN-OS will require BOTH address and user')
+    }
+    if ($dst.Users.Count -gt 0) { $review.Add('access role in destination is not supported: users ignored'); }
+
+    # empty cells after conversion would silently become "any": disable instead
+    $srcEmpty = (-not $src.Any -and $src.Names.Count -eq 0 -and $src.Users.Count -eq 0)
+    $dstEmpty = (-not $dst.Any -and $dst.Names.Count -eq 0)
+    $svcEmpty = (-not $svc.Any -and $svc.Services.Count -eq 0 -and $svc.Apps.Count -eq 0)
+    if ($srcEmpty -or $dstEmpty -or $svcEmpty) { $review.Add('a column is empty after conversion: rule disabled to avoid it becoming any'); $forcedOff = $true }
+
+    # zones (computed from the real objects, before NAT additions)
+    $fromZ = $null; $toZ = $null
+    if (-not $src.Any -and -not $negSrc) { $fromZ = Get-ZonesFor $src.Uids }
+    if (-not $dst.Any -and -not $negDst) { $toZ = Get-ZonesFor $dst.Uids }
+
+    # static NAT: add the public (pre-NAT) address next to the real server address
+    $dstNames = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($n in $dst.Names) { $dstNames.Add($n) }
+    $natAdded = $false
+    if (-not $dst.Any -and -not $negDst) {
+        foreach ($du in $dst.Uids) {
+            foreach ($pu in (Get-NatPubFor $du)) {
+                $pr = Convert-Addr $pu
+                if ($pr.Kind -eq 'name' -and -not $dstNames.Contains($pr.Name)) {
+                    $dstNames.Add($pr.Name)
+                    $natAdded = $true
+                    $review.Add("added pre-NAT address '$($pr.Name)' (destination NAT to a server in '" + (Get-ObjName $du) + "'): PAN-OS matches the public IP with the post-NAT zone")
+                }
+            }
+        }
+        # servers only covered by a broader network/range: not added automatically (would open more than needed)
+        foreach ($du in $dst.Uids) {
+            foreach ($np in (Get-NatCovered $du)) {
+                foreach ($pu in $np.Pubs) {
+                    $pr = Convert-Addr $pu
+                    if ($pr.Kind -eq 'name' -and -not $dstNames.Contains($pr.Name)) {
+                        $review.Add("published server '" + (Get-ObjName $np.Real) + "' is inside '" + (Get-ObjName $du) + "': if clients reach it by its public IP through this rule, add '$($pr.Name)' to the destination")
+                    }
+                }
+            }
+        }
+    }
+
+    # source text
+    $srcTxt = 'any'
+    if (-not $src.Any -and $src.Names.Count -gt 0) { $srcTxt = Format-Members $src.Names }
+    $userTxt = 'any'
+    if ($src.Users.Count -gt 0) { $userTxt = Format-Members $src.Users }
+    $dstTxt = 'any'
+    if (-not $dst.Any -and $dstNames.Count -gt 0) { $dstTxt = Format-Members $dstNames }
+
+    # logging
+    $trackName = ''
+    if ($r.track) { $trackName = Get-ObjName (Resolve-Uid ([string]$r.track.type)) }
+    $log = ($trackName -ne 'None')
+
+    # rule variants: ports and App-IDs cannot share one PAN-OS rule with OR logic
+    $baseName = [string]$r.name
+    if (-not $baseName) { $baseName = 'Rule_' + $num }
+    $variants = @()
+    if ($svc.Any -or $svcEmpty) {
+        $variants += , @((Get-SafeName $baseName 'rule' ([string]$r.uid)), 'any', 'any')
+    }
+    else {
+        if ($svc.Services.Count -gt 0) {
+            $variants += , @((Get-SafeName $baseName 'rule' ([string]$r.uid)), (Format-Members $svc.Services), 'any')
+        }
+        if ($svc.Apps.Count -gt 0) {
+            if ($svc.Services.Count -gt 0) {
+                $vn = Get-SafeName ($baseName + '-app') 'rule' ([string]$r.uid + '-app')
+                $review.Add('split in two rules: ports in the first, App-IDs (ICMP / IP protocols) in the second')
+            }
+            else { $vn = Get-SafeName $baseName 'rule' ([string]$r.uid) }
+            $variants += , @($vn, 'application-default', (Format-Members $svc.Apps))
+        }
+    }
+
+    # tags (after the variants, so the "split" review also gets tagged)
+    $tags = New-Object 'System.Collections.Generic.List[string]'
+    $secTag = Get-SectionTag $AccSections $num
+    if ($secTag) { $tags.Add($secTag) }
+    if ($review.Count -gt 0) { $tags.Add($RevTag); $script:SecReview++ }
+
+    $desc = Clean-Text (('CP rule ' + $num + '. ' + [string]$r.comments)) 1000
+
+    foreach ($v in $variants) {
+        $p = 'set rulebase security rules ' + $v[0]
+        $L_Sec.Add($p + ' from ' + (Format-Zones $fromZ) + ' to ' + (Format-Zones $toZ) + ' source ' + $srcTxt + ' destination ' + $dstTxt + ' source-user ' + $userTxt + ' application ' + $v[2] + ' service ' + $v[1] + ' action ' + $act)
+        if ($negSrc) { $L_Sec.Add($p + ' negate-source yes') }
+        if ($negDst) { $L_Sec.Add($p + ' negate-destination yes') }
+        if ($log) { $L_Sec.Add($p + ' log-end yes') }
+        if ($desc) { $L_Sec.Add($p + ' description "' + $desc + '"') }
+        if ($tags.Count -gt 0) { $L_Sec.Add($p + ' tag ' + (Format-Members $tags)) }
+        if ($disable -or $forcedOff) { $L_Sec.Add($p + ' disabled yes') }
+        $script:SecOut++
+    }
+    if ($forcedOff -and -not $disable) { $script:SecDisabledByUs++ }
+    foreach ($msg in ($review | Select-Object -Unique)) { Add-Report 'REVIEW' 'security-rule' $label $msg }
+}
+
+# ---------------------------------------------------------------- NAT rules
+$script:NatIn = 0; $script:NatOut = 0; $script:NatSkipped = 0; $script:NatUturn = 0
+
+function Get-AddrText([string]$uid) {
+    # 'any', a PAN-OS name, or $null if not convertible
+    if (Test-AnyObj $uid) { return 'any' }
+    $r = Convert-Addr (Resolve-Uid $uid)
+    if ($r.Kind -eq 'name' -and -not $r.IsEdl) { return $r.Name }
+    return $null
+}
+
+foreach ($nr in $NatRules) {
+    $script:NatIn++
+    $num = [int]$nr.'rule-number'
+    $label = "NAT #$num"
+    if ($nr.name) { $label = "NAT #$num $($nr.name)" }
+
+    if (-not (Test-InstallOn $nr.'install-on')) {
+        Add-Report 'INFO' 'nat-rule' $label 'Skipped: not installed on this cluster.'
+        $script:NatSkipped++
+        continue
+    }
+
+    $os = [string]$nr.'original-source'
+    $od = [string]$nr.'original-destination'
+    $osv = [string]$nr.'original-service'
+    $ts = [string]$nr.'translated-source'
+    $td = [string]$nr.'translated-destination'
+    $tsv = [string]$nr.'translated-service'
+    $review = New-Object 'System.Collections.Generic.List[string]'
+    $forcedOff = $false
+
+    # automatic NAT written with the same object on both sides: use the public IP from nat-settings
+    $forceGw = $false
+    $osU0 = Resolve-Uid $os
+    $odU0 = Resolve-Uid $od
+    if (-not (Test-Original $td) -and (Resolve-Uid $td) -eq $odU0) {
+        $tw = Get-NatTwinUid $odU0
+        if ($tw) { $od = $tw; Add-Report 'INFO' 'nat-rule' $label "Public IP of '$(Get-ObjName $odU0)' taken from its automatic NAT settings (object '$(Get-ObjName $tw)' created)." }
+        else { $review.Add('original and translated destination are the same object and no public IP was found: rule disabled'); $forcedOff = $true }
+    }
+    if (-not (Test-Original $ts) -and (Resolve-Uid $ts) -eq $osU0) {
+        $nsx = $null
+        if ($Obj.ContainsKey($osU0)) { $nsx = $Obj[$osU0].'nat-settings' }
+        if ([string]$nr.method -ne 'static' -and $nsx -and [string]$nsx.'hide-behind' -eq 'gateway') { $forceGw = $true }
+        else {
+            $tw = Get-NatTwinUid $osU0 ([string]$nr.method -ne 'static')
+            if ($tw) { $ts = $tw; Add-Report 'INFO' 'nat-rule' $label "Translated source of '$(Get-ObjName $osU0)' taken from its automatic NAT settings (object '$(Get-ObjName $tw)' created)." }
+            else { $review.Add('original and translated source are the same object and no NAT address was found: rule disabled'); $forcedOff = $true }
+        }
+    }
+
+    $srcTxt = Get-AddrText $os
+    $dstTxt = Get-AddrText $od
+    if ($null -eq $srcTxt -or $null -eq $dstTxt) {
+        Add-Report 'ERROR' 'nat-rule' $label ("Skipped: original source '{0}' or destination '{1}' could not be converted." -f (Get-ObjName (Resolve-Uid $os)), (Get-ObjName (Resolve-Uid $od)))
+        $script:NatSkipped++
+        continue
+    }
+
+    # service
+    $svcTxt = 'any'
+    if (-not (Test-AnyObj $osv)) {
+        $sr = Convert-Svc (Resolve-Uid $osv)
+        if (-not $sr.Any -and $sr.Services.Count -eq 1 -and $sr.Apps.Count -eq 0 -and $sr.Bad.Count -eq 0) {
+            $svcTxt = $sr.Services[0]
+            if ($SvcGroupNames.ContainsKey($svcTxt)) { $review.Add("original service is the service group '$svcTxt': check that your PAN-OS version accepts a group in a NAT rule, otherwise split the rule per service") }
+        }
+        elseif (-not $sr.Any) { $review.Add("original service '" + (Get-ObjName (Resolve-Uid $osv)) + "' is not a single TCP/UDP service: set to any and disabled"); $forcedOff = $true }
+    }
+
+    # source zone = zone(s) of the original source ('any' when the source is Any or cannot be placed)
+    $fromTxt = 'any'
+    if ($srcTxt -ne 'any') {
+        $fz = Get-ZonesFor @((Resolve-Uid $os))
+        if ($null -ne $fz) { $fromTxt = Format-Zones $fz }
+    }
+
+    # destination zone = zone of the pre-NAT destination (one PAN-OS rule per zone)
+    $toZones = $null
+    if ($dstTxt -eq 'any') { if ($InternetZone) { $toZones = @($InternetZone) } }
+    else { $toZones = Get-ZonesFor @((Resolve-Uid $od)) }
+    if ($null -eq $toZones) {
+        $toZones = @('ZONE_TO_SET')
+        $review.Add("destination zone could not be calculated: placeholder 'ZONE_TO_SET', rule disabled")
+        $forcedOff = $true
+    }
+
+    # translations
+    $tsKind = $null; $tsName = $null; $tsIsGw = $false
+    if (-not (Test-Original $ts)) {
+        $tsU = Resolve-Uid $ts
+        if ($forceGw -or ($Obj.ContainsKey($tsU) -and ($GatewayTypes -contains [string]$Obj[$tsU].type))) { $tsIsGw = $true }
+        else {
+            $tsName = Get-AddrText $ts
+            if ($null -eq $tsName -or $tsName -eq 'any') { $review.Add("translated source '" + (Get-ObjName $tsU) + "' not convertible: rule disabled"); $forcedOff = $true; $tsName = $null }
+        }
+        if ([string]$nr.method -eq 'static') { $tsKind = 'static-ip' } else { $tsKind = 'dynamic-ip-and-port' }
+    }
+    $tdName = $null
+    if (-not (Test-Original $td)) {
+        $tdName = Get-AddrText $td
+        if ($null -eq $tdName -or $tdName -eq 'any') { $review.Add("translated destination '" + (Get-ObjName (Resolve-Uid $td)) + "' not convertible: rule disabled"); $forcedOff = $true; $tdName = $null }
+    }
+    $tPort = $null
+    if (-not (Test-Original $tsv)) {
+        $tsvU = Resolve-Uid $tsv
+        if ($SvcPort.ContainsKey($tsvU) -and $SvcPort[$tsvU] -match '^\d+$') { $tPort = $SvcPort[$tsvU] }
+        else { $review.Add("translated service '" + (Get-ObjName $tsvU) + "' is not a single port: port translation not converted") }
+        if ($null -eq $tdName) { $review.Add('port translation without address translation: set the translated address manually'); $forcedOff = $true }
+    }
+
+    $baseName = [string]$nr.name
+    if (-not $baseName) { $baseName = 'NAT_' + $num }
+    $tags = New-Object 'System.Collections.Generic.List[string]'
+    $secTag = Get-SectionTag $NatSections $num
+    if ($secTag) { $tags.Add($secTag) }
+    if ($review.Count -gt 0) { $tags.Add($RevTag) }
+    $desc = Clean-Text ('CP NAT ' + $num + ' (' + [string]$nr.method + $(if ($nr.'auto-generated' -eq $true) { ', automatic' } else { '' }) + '). ' + [string]$nr.comments) 1000
+    $zl = @($toZones)
+
+    # U-turn (hairpin): clients in the same zone as a published server, reaching it by its public address.
+    # Without source NAT the server would answer them directly and the session would break.
+    $uturnZone = $null; $uturnIp = $null; $uturnMade = $false
+    if ($tdName -and -not $tsKind -and $nr.enabled -ne $false -and $dstTxt -ne 'any' -and -not $forcedOff) {
+        $srvZ = Get-ZonesFor @((Resolve-Uid $td))
+        if ($null -ne $srvZ -and @($srvZ).Count -eq 1) {
+            $uturnZone = @($srvZ)[0]
+            if ($ZoneIfIp.ContainsKey($uturnZone)) { $uturnIp = $ZoneIfIp[$uturnZone] }
+        }
+        if (-not $uturnIp) { $review.Add("no U-turn rule generated for '$tdName': its zone or the firewall interface IP in that zone is unknown") }
+    }
+
+    foreach ($z in $zl) {
+        $key = [string]$nr.uid
+        $nn = $baseName
+        if ($zl.Count -gt 1) { $nn = $baseName + '_' + $z; $key = $key + ':' + $z }
+
+        # U-turn rule first: PAN-OS NAT is first match, it must sit above the normal destination NAT rule
+        if ($uturnIp -and $z -ne 'ZONE_TO_SET') {
+            $urn = Get-SafeName ($nn + '_uturn') 'nat' ($key + ':uturn')
+            $up = 'set rulebase nat rules ' + $urn
+            $L_Nat.Add($up + ' from ' + $uturnZone + ' to ' + $z + ' source any destination ' + $dstTxt + ' service ' + $svcTxt)
+            $L_Nat.Add($up + ' source-translation dynamic-ip-and-port translated-address ' + $uturnIp)
+            $dtu = $up + ' destination-translation translated-address ' + $tdName
+            if ($tPort) { $dtu = $dtu + ' translated-port ' + $tPort }
+            $L_Nat.Add($dtu)
+            $L_Nat.Add($up + ' description "' + (Clean-Text ('U-turn: clients in ' + $uturnZone + ' reaching ' + $tdName + ' by its public address. Generated from CP NAT ' + $num + '.') 1000) + '"')
+            $L_Nat.Add($up + ' tag ' + $RevTag)
+            $script:NatUturn++
+            $uturnMade = $true
+        }
+
+        $rn = Get-SafeName $nn 'nat' $key
+        $p = 'set rulebase nat rules ' + $rn
+        $L_Nat.Add($p + ' from ' + $fromTxt + ' to ' + $z + ' source ' + $srcTxt + ' destination ' + $dstTxt + ' service ' + $svcTxt)
+        if ($tsKind) {
+            if ($tsIsGw) {
+                if ($ZoneIfIp.ContainsKey($z)) {
+                    $L_Nat.Add($p + ' source-translation ' + $tsKind + ' translated-address ' + $ZoneIfIp[$z])
+                    $review.Add("hide behind gateway: translated to the Check Point interface IP $($ZoneIfIp[$z]) of zone $z (consider 'interface-address' on the PAN-OS egress interface)")
+                }
+                else {
+                    $review.Add("hide behind gateway: no interface IP known for zone $z, set the source translation manually")
+                    $forcedOff = $true
+                }
+            }
+            elseif ($tsName) {
+                $L_Nat.Add($p + ' source-translation ' + $tsKind + ' translated-address ' + $tsName)
+            }
+        }
+        if ($tdName) {
+            $dt = $p + ' destination-translation translated-address ' + $tdName
+            if ($tPort) { $dt = $dt + ' translated-port ' + $tPort }
+            $L_Nat.Add($dt)
+        }
+        if ($desc) { $L_Nat.Add($p + ' description "' + $desc + '"') }
+        if ($tags.Count -gt 0 -or $review.Count -gt 0) {
+            if ($review.Count -gt 0 -and -not $tags.Contains($RevTag)) { $tags.Add($RevTag) }
+            $L_Nat.Add($p + ' tag ' + (Format-Members $tags))
+        }
+        if ($nr.enabled -eq $false -or $forcedOff) { $L_Nat.Add($p + ' disabled yes') }
+        $script:NatOut++
+    }
+    if ($zl.Count -gt 1) { $review.Add('destination spans several zones: one PAN-OS NAT rule created per zone') }
+    if ($uturnMade) {
+        $review.Add("U-turn rule added above it: clients in zone $uturnZone are source-NATed to $uturnIp (Check Point interface IP: replace it if the PAN-OS interface IP differs). A security rule from $uturnZone to $uturnZone with destination $dstTxt is also needed.")
+    }
+    foreach ($msg in ($review | Sort-Object -Unique)) { Add-Report 'REVIEW' 'nat-rule' $label $msg }
+}
+
+# ---------------------------------------------------------------- informational items
+foreach ($e in $ObjList) {
+    if ([string]$e.type -eq 'updatable-object') { Add-Report 'WARN' 'address' ([string]$e.name) 'Updatable object (Check Point cloud object) not converted: use a PAN-OS EDL or App-ID instead.' }
+}
+
+# ---------------------------------------------------------------- write outputs
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$allObj = New-Object 'System.Collections.Generic.List[string]'
+foreach ($l in $L_Tag) { $allObj.Add($l) }
+foreach ($l in $L_Obj) { $allObj.Add($l) }
+[System.IO.File]::WriteAllLines((Join-Path $OutDir '00_zones_TODO.txt'), [string[]]$L_Zone, $utf8)
+[System.IO.File]::WriteAllLines((Join-Path $OutDir '01_objects.txt'), [string[]]$allObj, $utf8)
+[System.IO.File]::WriteAllLines((Join-Path $OutDir '02_security_rules.txt'), [string[]]$L_Sec, $utf8)
+[System.IO.File]::WriteAllLines((Join-Path $OutDir '03_nat_rules.txt'), [string[]]$L_Nat, $utf8)
+$vpnOut = New-Object 'System.Collections.Generic.List[string]'
+$vpnOut.Add('# Site-to-site VPN converted from Check Point communities. VERIFY ON A LAB FIRST: CLI syntax not tested.')
+$vpnOut.Add('# Lines starting with "# TODO" must be completed (outside interface, pre-shared key) and uncommented: the commit fails without them.')
+$vpnOut.Add('# Routes use the legacy virtual-router syntax (-VirtualRouter ' + $VirtualRouter + '). With Advanced Routing, recreate them under the logical router.')
+$vpnOut.Add('# Load this file AFTER 01 (objects) and BEFORE 02 (security rules), which reference zone ' + $VpnZoneName + '.')
+$vpnOut.Add('# Lines starting with # are notes: do not paste them.')
+foreach ($l in $L_Vpn) { $vpnOut.Add($l) }
+[System.IO.File]::WriteAllLines((Join-Path $OutDir '04_vpn.txt'), [string[]]$vpnOut, $utf8)
+$Report | Export-Csv -Path (Join-Path $OutDir 'report.csv') -NoTypeInformation -Encoding UTF8 -UseCulture
+$NameMap | Export-Csv -Path (Join-Path $OutDir 'name_map.csv') -NoTypeInformation -Encoding UTF8 -UseCulture
+
+# summary
+$typeCount = @{}
+foreach ($e in $ObjList) { $k = [string]$e.type; if ($typeCount.ContainsKey($k)) { $typeCount[$k]++ } else { $typeCount[$k] = 1 } }
+$S = New-Object 'System.Collections.Generic.List[string]'
+$S.Add('Check Point -> PAN-OS conversion summary   ' + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
+$S.Add('Load order (configure mode): zones from 00 (by hand) -> 01_objects -> 04_vpn (after completing the TODO lines) -> 02_security_rules -> 03_nat_rules -> validate -> commit.')
+$S.Add('Lines starting with # are notes, not commands: do not paste them.')
+$S.Add('Cluster: ' + $Gw.name + '   Access file: ' + $AccessSets[0].Name + '   NAT file: ' + $(if ($NatSets.Count -eq 1) { $NatSets[0].Name } else { '(none)' }))
+$S.Add('')
+$S.Add('OBJECTS (Check Point count -> PAN-OS objects created)')
+$S.Add(('  hosts+networks+ranges+DNS+gateways : {0}+{1}+{2}+{3} -> {4} addresses' -f $typeCount['host'], $typeCount['network'], $typeCount['address-range'], $typeCount['dns-domain'], $script:CntAddr))
+$S.Add(('  groups                             : {0} -> {1} address groups' -f $typeCount['group'], $script:CntGrp))
+$S.Add(('  network feeds                      : {0} -> {1} external lists' -f $typeCount['network-feed'], $script:CntEdl))
+$S.Add(('  TCP+UDP services                   : {0}+{1} -> {2} services' -f $typeCount['service-tcp'], $typeCount['service-udp'], $script:CntSvc))
+$S.Add(('  service groups                     : {0} -> {1} service groups (mixed groups are expanded in rules)' -f $typeCount['service-group'], $script:CntSvcGrp))
+$S.Add('')
+$S.Add('SECURITY RULES')
+$S.Add(('  read {0}, skipped (other gateway) {1}, written {2} (splits included)' -f $script:SecIn, $script:SecSkipped, $script:SecOut))
+$S.Add(('  rules tagged {0}: {1}   disabled by the converter: {2}' -f $RevTag, $script:SecReview, $script:SecDisabledByUs))
+$S.Add('')
+$S.Add('NAT RULES')
+$S.Add(('  read {0}, skipped {1}, written {2}, plus {3} U-turn rules' -f $script:NatIn, $script:NatSkipped, $script:NatOut, $script:NatUturn))
+$S.Add('')
+$S.Add('ZONES')
+$S.Add(('  {0} zones proposed, Internet/default zone: {1}' -f $zoneNames.Count, $(if ($InternetZone) { $InternetZone } else { '(none)' })))
+$S.Add(('  routes used from routes file: {0}' -f $(if ($RoutesFile) { $script:RouteCount } else { '(no -RoutesFile given)' })))
+$S.Add('')
+$S.Add('VPN')
+$S.Add(('  communities in export: {0}, site-to-site tunnels written: {1} (tunnel.{2} and up, zone {3})' -f $Communities.Count, $script:VpnTunnels, $TunnelStart, $VpnZoneName))
+$S.Add('')
+$S.Add('REPORT LINES BY SEVERITY')
+foreach ($g in ($Report | Group-Object Severity | Sort-Object Name)) { $S.Add(('  {0,-7} {1}' -f $g.Name, $g.Count)) }
+[System.IO.File]::WriteAllLines((Join-Path $OutDir 'summary.txt'), [string[]]$S, $utf8)
+
+$S | ForEach-Object { Write-Host $_ }
+Write-Host ''
+Write-Host "Files written to $OutDir"
