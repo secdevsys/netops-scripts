@@ -1,0 +1,23 @@
+$j = Get-Content .\DEV_POLICY_objects.json -Raw -Encoding UTF8 | ConvertFrom-Json
+$c = @($j | Where-Object { $_.type -like 'vpn-community*' })
+$out = @()
+$out += '--- communities'
+$out += $c | Group-Object type | ForEach-Object { '{0} = {1}' -f $_.Name, $_.Count }
+$out += '--- community settings (distinct values)'
+foreach ($p in 'encryption-method','encryption-suite','tunnel-granularity','use-shared-secret') {
+    $out += "$p : " + (($c | ForEach-Object { $_.$p } | Where-Object { $null -ne $_ } | Sort-Object -Unique) -join ', ')
+}
+foreach ($p in 'encryption-algorithm','data-integrity','diffie-hellman-group','ike-p1-rekey-time') {
+    $out += "ike-phase-1.$p : " + (($c | ForEach-Object { $_.'ike-phase-1'.$p } | Where-Object { $null -ne $_ } | Sort-Object -Unique) -join ', ')
+}
+foreach ($p in 'encryption-algorithm','data-integrity','ike-p2-use-pfs','ike-p2-pfs-dh-grp','ike-p2-rekey-time') {
+    $out += "ike-phase-2.$p : " + (($c | ForEach-Object { $_.'ike-phase-2'.$p } | Where-Object { $null -ne $_ } | Sort-Object -Unique) -join ', ')
+}
+$out += '--- peer types per community'
+foreach ($x in $c) {
+    $peers = @($x.gateways) + @($x.'center-gateways') + @($x.'satellite-gateways') | Where-Object { $_ }
+    $types = ($peers | Group-Object type | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', '
+    $dom = ($peers | ForEach-Object { $_.'vpn-settings'.'vpn-domain-type' } | Where-Object { $_ } | Sort-Object -Unique) -join ', '
+    $out += '{0}: {1}   (encryption domain type: {2})' -f $x.type, $types, $dom
+}
+$out | Out-File vpn_inventory.txt -Encoding utf8
