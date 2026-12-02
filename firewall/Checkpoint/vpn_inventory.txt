@@ -1,0 +1,26 @@
+--- communities
+vpn-community-star = 3
+vpn-community-meshed = 3
+vpn-community-remote-access = 1
+--- community settings (distinct values)
+encryption-method : ikev1 for ipv4 and ikev2 for ipv6 only, ikev2 only, prefer ikev2 but support ikev1
+encryption-suite : custom
+tunnel-granularity : per_host, per_subnet
+use-shared-secret : False, True
+ike-phase-1.encryption-algorithm : aes-256
+ike-phase-1.data-integrity : sha1, sha256
+ike-phase-1.diffie-hellman-group : group-14, group-2, group-20
+ike-phase-1.ike-p1-rekey-time : 480, 1400, 1440
+ike-phase-2.encryption-algorithm : aes-128, aes-256
+ike-phase-2.data-integrity : sha1, sha256
+ike-phase-2.ike-p2-use-pfs : False, True
+ike-phase-2.ike-p2-pfs-dh-grp : group-14, group-2, group-20, group-5
+ike-phase-2.ike-p2-rekey-time : 1800, 3600, 14400
+--- peer types per community
+vpn-community-star: simple-cluster x1, interoperable-device x1   (encryption domain type: manual)
+vpn-community-star: simple-cluster x1, interoperable-device x1   (encryption domain type: manual)
+vpn-community-star: simple-cluster x1, interoperable-device x1   (encryption domain type: addresses_behind_gw, manual)
+vpn-community-meshed: simple-cluster x1   (encryption domain type: manual)
+vpn-community-meshed:    (encryption domain type: )
+vpn-community-meshed: simple-cluster x1, interoperable-device x1   (encryption domain type: manual)
+vpn-community-remote-access: simple-cluster x1   (encryption domain type: manual)
